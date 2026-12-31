@@ -1895,8 +1895,12 @@ async function onGlobalClick(event) {
     // 账号设置
     case 'account-add':
       stop(); openAccountModal(app); return;
-    case 'account-add-qr':
-      stop(); openQrModal(app, { name: '' }); return;
+    case 'account-add-qr': {
+      stop();
+      const current = app.task();
+      openQrModal(app, { taskId: current?.id || '', name: current?.name || '' });
+      return;
+    }
     case 'account-verify': {
       stop();
       try {

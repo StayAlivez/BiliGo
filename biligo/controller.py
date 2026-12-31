@@ -227,8 +227,36 @@ class AppController:
         self.recorder = RecorderManager(self)
         self.exporter = RecordExporter(self)
 
+        # 绑定账号的任务以账号库 Cookie 为准（修复历史配置里账号已更新、任务仍残留旧 Cookie 的情况）
+        reconciled = False
         for task in self.cfg.tasks:
-            self.cookie_states[task.id] = local_cookie_state(task.cookie)
+            if not task.account_id:
+                continue
+            account = self.cfg.account_by_id(task.account_id)
+            if account is not None and account.cookie and task.cookie != account.cookie:
+                task.cookie = account.cookie
+                reconciled = True
+        for task in self.cfg.tasks:
+            bound_state = None
+            if task.account_id:
+                bound_state = self.account_states.get(task.account_id)
+            if bound_state is not None and bound_state.fingerprint == cookie_fingerprint(task.cookie):
+                self.cookie_states[task.id] = CookieState(
+                    state=bound_state.state,
+                    message=bound_state.message,
+                    uid=bound_state.uid,
+                    uname=bound_state.uname,
+                    checked_at=bound_state.checked_at,
+                    warnings=list(bound_state.warnings),
+                    fingerprint=bound_state.fingerprint,
+                )
+            else:
+                self.cookie_states[task.id] = local_cookie_state(task.cookie)
+        if reconciled:
+            try:
+                save_config(self.cfg, self.config_path)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------ 基础通知
     def notify(self, event: str, **payload: Any) -> None:
@@ -513,10 +541,66 @@ class AppController:
         threading.Thread(target=worker, name=f"cookie-{task_id}", daemon=True).start()
 
     def verify_all_cookies(self) -> None:
+        """启动时统一验证账号库和任务 Cookie（异步，不阻塞界面）。"""
+        verified_accounts: dict[str, str] = {}
+        for account in self.cfg.accounts:
+            raw = (account.cookie or "").strip()
+            if local_cookie_state(raw).state in (STATE_EMPTY, STATE_MALFORMED):
+                continue
+            verified_accounts[account.id] = raw
+            self.verify_account_async(account.id, force=False)
         for task in self.cfg.tasks:
+            if task.account_id and task.account_id in verified_accounts and task.cookie == verified_accounts[task.account_id]:
+                # 绑定账号的任务由账号验证结果统一同步，避免重复请求
+                continue
             state = self.cookie_states.get(task.id) or local_cookie_state(task.cookie)
-            if state.state in (STATE_UNVERIFIED, STATE_CHECKING):
-                self.verify_cookie_async(task.id, force=True)
+            if state.state not in (STATE_EMPTY, STATE_MALFORMED):
+                self.verify_cookie_async(task.id, force=False)
+
+    def _adopt_valid_account_cookie(self, task: TaskConfig) -> bool:
+        """任务自己的 Cookie 失效时，自动换用同 UID 账号库里已验证通过的新 Cookie。"""
+        if task.account_id:
+            return False
+        task_state = self.cookie_states.get(task.id)
+        uid = (task_state.uid if task_state is not None else "") or local_cookie_state(task.cookie).uid
+        if not uid:
+            return False
+        candidates: list[tuple[float, AccountConfig, CookieState]] = []
+        for account in self.cfg.accounts:
+            if not account.cookie:
+                continue
+            state = self.account_states.get(account.id)
+            if state is None or state.state != STATE_VALID:
+                continue
+            account_uid = state.uid or local_cookie_state(account.cookie).uid
+            if account_uid == uid:
+                candidates.append((state.checked_at or 0.0, account, state))
+        if not candidates:
+            return False
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _, account, state = candidates[0]
+        task.account_id = account.id
+        task.cookie = account.cookie
+        self._cookie_jobs[task.id] += 1
+        self.cookie_states[task.id] = CookieState(
+            state=state.state,
+            message=state.message,
+            uid=state.uid,
+            uname=state.uname,
+            checked_at=state.checked_at,
+            warnings=list(state.warnings),
+            fingerprint=cookie_fingerprint(account.cookie),
+        )
+        self.notify("task_changed", task_id=task.id, fields=["cookie", "account"])
+        self.notify("cookie_changed", task_id=task.id)
+        self.notify("tasks_changed")
+        log.info(
+            "任务「%s」旧 Cookie 已失效，已自动改用账号「%s」的新 Cookie",
+            task.display_name,
+            account.display_name,
+        )
+        self.schedule_save()
+        return True
 
     def set_save_cookie(self, enabled: bool) -> None:
         self.cfg.save_cookie = bool(enabled)
@@ -710,6 +794,14 @@ class AppController:
                 self.cookie_states[task.id] = state
                 self.notify("cookie_changed", task_id=task.id)
                 self.notify("task_changed", task_id=task.id, fields=["account"])
+        if state.state == STATE_VALID:
+            # 未绑定账号、但自己 Cookie 已失效且 UID 相同的任务，自动换用这个刚验证通过的新 Cookie
+            for task in self.cfg.tasks:
+                if task.account_id:
+                    continue
+                tstate = self.cookie_states.get(task.id)
+                if tstate is not None and tstate.state in (STATE_EXPIRED, STATE_MALFORMED):
+                    self._adopt_valid_account_cookie(task)
         if meta_changed:
             self.schedule_save()
         self.notify("accounts_changed")
@@ -717,7 +809,7 @@ class AppController:
     def apply_qr_cookie(
         self, cookie: str, task_id: str = "", account_id: str = "", name: str = ""
     ) -> AccountConfig:
-        """扫码登录成功后写入 Cookie：更新账号库并绑定到指定任务。"""
+        """扫码登录成功后写入 Cookie：更新账号库，并同步到所有绑定该账号的任务。"""
         cookie = (cookie or "").strip()
         if not cookie:
             raise ValueError("扫码成功但没有拿到有效 Cookie")
@@ -743,20 +835,42 @@ class AppController:
                 self.cfg.accounts.append(account)
                 log.info("扫码登录成功，已保存账号：%s", account.display_name)
         account.cookie = cookie
-        self.account_states[account.id] = local_cookie_state(cookie)
+        base = local_cookie_state(cookie)
+        self.account_states[account.id] = base
         self._cookie_jobs[f"acct:{account.id}"] += 1
         self.notify("accounts_changed")
+
+        # 目标任务（显式传入）与新账号绑定；同时找出所有已绑定该账号的任务
+        bound_ids: set[str] = set()
         if task_id:
             task = self.cfg.task_by_id(task_id)
             if task is not None:
                 task.account_id = account.id
-                task.cookie = cookie
-                self._cookie_jobs[task_id] += 1
-                self.cookie_states[task_id] = local_cookie_state(cookie)
-                self.notify("tasks_changed")
-                self.notify("task_changed", task_id=task_id, fields=["cookie", "account"])
-                self.notify("cookie_changed", task_id=task_id)
-                self.verify_cookie_async(task_id, force=True)
+                bound_ids.add(task.id)
+        for task in self.cfg.tasks:
+            if task.account_id == account.id:
+                bound_ids.add(task.id)
+        for task in self.cfg.tasks:
+            if task.id not in bound_ids:
+                continue
+            task.cookie = cookie
+            self._cookie_jobs[task.id] += 1
+            self.cookie_states[task.id] = CookieState(
+                state=STATE_CHECKING,
+                message="正在验证登录状态…",
+                uid=base.uid,
+                fingerprint=base.fingerprint,
+            )
+            self.notify("task_changed", task_id=task.id, fields=["cookie", "account"])
+            self.notify("cookie_changed", task_id=task.id)
+        if bound_ids:
+            self.notify("tasks_changed")
+            log.info(
+                "扫码 Cookie 已同步到 %d 个绑定任务（账号「%s」）",
+                len(bound_ids),
+                account.display_name,
+            )
+        # 由账号验证统一回调，验证成功后 _on_account_verified 会把结果同步到所有绑定任务
         self.verify_account_async(account.id, force=True)
         self.schedule_save()
         return account
@@ -836,6 +950,10 @@ class AppController:
     def start_services(self) -> None:
         self.recorder.start()
         self.downloader.start_scheduler()
+        try:
+            self.verify_all_cookies()
+        except Exception:  # noqa: BLE001
+            log.exception("启动时验证 Cookie 失败")
 
     # ------------------------------------------------------------------ 任务增删
     def _messages_dir(self) -> Path:
@@ -2056,6 +2174,8 @@ class AppController:
         if state.state == STATE_VALID:
             log.info("任务「%s」Cookie 验证通过：%s", task.display_name, state.detail)
         elif state.state == STATE_EXPIRED:
+            if self._adopt_valid_account_cookie(task):
+                return
             log.warning("任务「%s」Cookie 已失效：%s", task.display_name, state.message)
         self.notify("cookie_changed", task_id=task_id)
         self.notify("task_changed", task_id=task_id, fields=["account"])

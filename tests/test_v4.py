@@ -187,6 +187,133 @@ class AccountSettingsTests(ControllerV4Base):
         self.assertEqual(another.id, account.id)
         self.assertEqual(len(controller.accounts()), 1)
 
+    def test_qr_cookie_for_existing_account_syncs_all_bound_tasks(self) -> None:
+        from biligo.auth import CookieState, cookie_fingerprint
+
+        controller = self.controller
+        t2 = controller.add_task(name="任务二", room_id=222)
+        account = controller.add_account("主号", GOOD_COOKIE, verify=False)
+        controller.assign_account("t1", account.id)
+        controller.assign_account(t2.id, account.id)
+        fresh = "SESSDATA=fresh%2C1; bili_jct=freshcsrf; DedeUserID=57796390"
+        with mock.patch.object(controller, "verify_account_async") as verify_account:
+            controller.apply_qr_cookie(fresh, account_id=account.id, name="不应改名")
+        self.assertEqual(controller.account(account.id).name, "主号")
+        self.assertEqual(controller.account(account.id).cookie, fresh)
+        verify_account.assert_called_once_with(account.id, force=True)
+        # 所有绑定该账号的任务立即换成新 Cookie，并进入验证中
+        for tid in ("t1", t2.id):
+            task = controller.task(tid)
+            self.assertEqual(task.cookie, fresh)
+            self.assertEqual(task.account_id, account.id)
+            self.assertEqual(controller.cookie_state(tid).state, "checking")
+        # 账号验证通过后，状态同步到全部绑定任务
+        fp = cookie_fingerprint(fresh)
+        valid = CookieState(state="valid", message="登录状态有效", uid="57796390", uname="熊本转校生",
+                            checked_at=time.time(), fingerprint=fp)
+        key = f"acct:{account.id}"
+        controller._on_account_verified({"account_id": account.id, "generation": controller._cookie_jobs[key], "state": valid})
+        for tid in ("t1", t2.id):
+            self.assertEqual(controller.cookie_state(tid).state, "valid")
+            self.assertEqual(controller.cookie_state(tid).uname, "熊本转校生")
+
+    def test_bound_task_cookie_reconciled_from_account_on_load(self) -> None:
+        from biligo.config import AccountConfig, AppConfig, TaskConfig, save_config
+        from biligo.controller import AppController
+
+        fresh = "SESSDATA=fresh%2C1; bili_jct=freshcsrf; DedeUserID=57796390"
+        cfg = AppConfig(
+            tasks=[TaskConfig(id="t1", name="任务一", room_id=111, cookie=GOOD_COOKIE, account_id="acc1",
+                              messages_file=str(self.messages))],
+            accounts=[AccountConfig(id="acc1", name="主号", cookie=fresh)],
+            active_task_id="t1",
+        )
+        folder = _case_dir("reconcile")
+        config_path = folder / "config.json"
+        save_config(cfg, config_path)
+        controller = AppController(config_path=config_path, save_delay=60.0)
+        try:
+            self.assertEqual(controller.task("t1").cookie, fresh)
+            # 再次保存后配置文件里的旧任务 Cookie 也已被修正
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["tasks"][0]["cookie"], fresh)
+        finally:
+            controller.shutdown()
+
+    def test_expired_task_auto_adopts_valid_same_uid_account_cookie(self) -> None:
+        from biligo.auth import CookieState, cookie_fingerprint
+
+        controller = self.controller
+        fresh = "SESSDATA=new%2C2; bili_jct=newcsrf2; DedeUserID=57796390"
+        account = controller.add_account("新号", fresh, verify=False)
+        controller.account_states[account.id] = CookieState(
+            state="valid", message="登录状态有效", uid="57796390", uname="熊本转校生",
+            checked_at=time.time(), fingerprint=cookie_fingerprint(fresh),
+        )
+        task = controller.task("t1")
+        task.cookie = GOOD_COOKIE
+        controller.cookie_states["t1"] = CookieState(
+            state="expired", message="账号未登录", uid="57796390",
+            checked_at=time.time(), fingerprint=cookie_fingerprint(GOOD_COOKIE),
+        )
+        controller._cookie_jobs["t1"] += 1
+        expired = CookieState(
+            state="expired", message="账号未登录", uid="57796390",
+            checked_at=time.time(), fingerprint=cookie_fingerprint(GOOD_COOKIE),
+        )
+        controller._on_cookie_verified({
+            "task_id": "t1", "generation": controller._cookie_jobs["t1"], "state": expired,
+        })
+        self.assertEqual(task.account_id, account.id)
+        self.assertEqual(task.cookie, fresh)
+        self.assertEqual(controller.cookie_state("t1").state, "valid")
+        self.assertEqual(controller.cookie_state("t1").uname, "熊本转校生")
+
+    def test_account_verified_auto_adopts_for_expired_unbound_task(self) -> None:
+        from biligo.auth import CookieState, cookie_fingerprint
+
+        controller = self.controller
+        fresh = "SESSDATA=new%2C3; bili_jct=newcsrf3; DedeUserID=57796390"
+        account = controller.add_account("新号2", fresh, verify=False)
+        task = controller.task("t1")
+        task.cookie = GOOD_COOKIE
+        controller.cookie_states["t1"] = CookieState(
+            state="expired", message="账号未登录", uid="57796390",
+            checked_at=time.time(), fingerprint=cookie_fingerprint(GOOD_COOKIE),
+        )
+        controller._cookie_jobs[f"acct:{account.id}"] += 1
+        valid = CookieState(
+            state="valid", message="登录状态有效", uid="57796390", uname="熊本转校生",
+            checked_at=time.time(), fingerprint=cookie_fingerprint(fresh),
+        )
+        controller._on_account_verified({
+            "account_id": account.id, "generation": controller._cookie_jobs[f"acct:{account.id}"], "state": valid,
+        })
+        self.assertEqual(task.account_id, account.id)
+        self.assertEqual(task.cookie, fresh)
+        self.assertEqual(controller.cookie_state("t1").state, "valid")
+
+    def test_verify_all_cookies_checks_accounts_and_unbound_tasks(self) -> None:
+        controller = self.controller
+        fresh = "SESSDATA=new%2C4; bili_jct=newcsrf4; DedeUserID=57796390"
+        account = controller.add_account("待验证", fresh, verify=False)
+        task = controller.task("t1")
+        task.cookie = GOOD_COOKIE
+        controller.cookie_states.pop("t1", None)
+        with mock.patch.object(controller, "verify_account_async") as va, \
+             mock.patch.object(controller, "verify_cookie_async") as vt:
+            controller.verify_all_cookies()
+        va.assert_called_once_with(account.id, force=False)
+        vt.assert_called_once_with("t1", force=False)
+        # 绑定账号的任务由账号验证统一同步，不重复发请求
+        controller.assign_account("t1", account.id)
+        controller.cookie_states["t1"] = controller.cookie_states.get("t1")
+        with mock.patch.object(controller, "verify_account_async") as va, \
+             mock.patch.object(controller, "verify_cookie_async") as vt:
+            controller.verify_all_cookies()
+        va.assert_called_once_with(account.id, force=False)
+        vt.assert_not_called()
+
     def test_auto_record_forces_monitor_and_qn_validation(self) -> None:
         controller = self.controller
         ok, errors = controller.update_task("t1", {"auto_record": True})
@@ -481,7 +608,7 @@ class ServerApiTests(ControllerV4Base):
         self.assertEqual(status, 200)
         payload = json.loads(raw)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["version"], "4.0.5")
+        self.assertEqual(payload["version"], "4.0.6")
         self.assertEqual(len(payload["tasks"]), 1)
         self.assertIn("single_pending", payload["tasks"][0])
         status, _, raw = self._request("/overlay?task=t1")
